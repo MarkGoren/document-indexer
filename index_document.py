@@ -20,6 +20,16 @@ from google import genai
 # Text extraction
 # ----------------------------
 def extract_text_from_docx(path: Path) -> str:
+    """
+    Extracts plain text from a .docx file.
+
+    Args:
+        path: Path object pointing to a .docx file.
+
+    Returns:
+        A single string containing the full document text.
+        Paragraphs are separated by two newlines ("\n\n").
+    """
     doc = Document(str(path))
     parts = []
     for p in doc.paragraphs:
@@ -30,6 +40,16 @@ def extract_text_from_docx(path: Path) -> str:
 
 
 def extract_text_from_pdf(path: Path) -> str:
+    """
+    Extracts plain text from a PDF file (page by page).
+
+    Args:
+        path: Path object pointing to a .pdf file.
+
+    Returns:
+        A single string containing the PDF text.
+        Pages are separated by two newlines ("\n\n").
+    """
     parts = []
     with pdfplumber.open(str(path)) as pdf:
         for page in pdf.pages:
@@ -40,6 +60,15 @@ def extract_text_from_pdf(path: Path) -> str:
 
 
 def extract_text(file_path: Path) -> str:
+    """
+    dispatcher that extracts text based on file extension.
+
+    Args:
+        file_path: Path object to the input file.
+
+    Returns:
+        Extracted document text as a string.
+    """
     suffix = file_path.suffix.lower()
     if suffix == ".docx":
         return extract_text_from_docx(file_path)
@@ -52,6 +81,20 @@ def extract_text(file_path: Path) -> str:
 # Packing / chunking helpers
 # ----------------------------
 def _pack_units(units: List[str], max_chars: int, separator: str = " ") -> List[str]:
+    """
+    Packs a list of small text units into chunk strings up to max_chars.
+
+    Args:
+        units: List of text units (already split at sentence/paragraph level, etc.).
+        max_chars: Max allowed length (character count) per chunk.
+        separator: What to place between units when joining them.
+
+    Returns:
+        List of chunk strings, each smaller than max_chars.
+
+    Raises:
+        ValueError: If max_chars <= 0.
+    """
     if max_chars <= 0:
         raise ValueError("max_chars must be > 0")
 
@@ -83,9 +126,44 @@ def _pack_units(units: List[str], max_chars: int, separator: str = " ") -> List[
 
 
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+")
+"""
+Regex used for sentence splitting.
+
+Meaning:
+- Split where there is whitespace AFTER a '.', '!' or '?'
+"""
 
 
 def chunk_fixed_size_with_overlap(text: str, chunk_size: int, overlap: int) -> List[str]:
+    """
+    Splits text into fixed-size character chunks with overlap.
+
+    What it does:
+    - Takes a sliding window over the raw string
+    - Each chunk is chunk_size characters long
+    - The next chunk starts (chunk_size - overlap) characters after the last start
+
+    Example:
+        chunk_size=100, overlap=20
+        chunk 1: [0:100]
+        chunk 2: [80:180]
+        chunk 3: [160:260]
+        ...
+
+    Args:
+        text: Input text to chunk.
+        chunk_size: Size of each chunk in characters.
+        overlap: Number of characters to repeat between consecutive chunks.
+
+    Returns:
+        List of chunk strings.
+
+    Raises:
+        ValueError:
+            - if chunk_size <= 0
+            - if overlap < 0
+            - if overlap >= chunk_size
+    """
     if chunk_size <= 0:
         raise ValueError("chunk_size must be > 0")
     if overlap < 0:
@@ -114,6 +192,21 @@ def chunk_fixed_size_with_overlap(text: str, chunk_size: int, overlap: int) -> L
 
 
 def chunk_sentence_based(text: str, max_chars: int) -> List[str]:
+    """
+    Splits text into sentences, then packs those sentences into chunks up to max_chars.
+
+    What it does:
+    - Normalizes whitespace (collapses multiple spaces/newlines into single spaces)
+    - Splits into sentences using a simple regex (., !, ?)
+    - Uses _pack_units() to group sentences into chunks <= max_chars
+
+    Args:
+        text: Input text.
+        max_chars: Max characters per chunk when packing sentences.
+
+    Returns:
+        List of sentence-packed chunk strings.
+    """
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return []
@@ -123,9 +216,22 @@ def chunk_sentence_based(text: str, max_chars: int) -> List[str]:
 
 def chunk_paragraph_based(text: str, max_chars: int) -> List[str]:
     """
-    Split on blank lines into paragraphs, normalize whitespace, then pack into chunks.
-    If a single paragraph exceeds max_chars, hard-split it so you never end up with
-    one massive chunk.
+    Splits text into paragraphs, then packs them into chunks up to max_chars.
+
+    What it does:
+    - Splits on blank lines to detect paragraphs
+    - Normalizes whitespace inside each paragraph
+    - If a paragraph is longer than max_chars, it hard-splits it into pieces
+      (so you never end up with a single massive chunk)
+    - Finally, it uses _pack_units() to pack paragraphs/pieces together into final chunks
+      using double-newline separators
+
+    Args:
+        text: Input text.
+        max_chars: Max characters per chunk.
+
+    Returns:
+        List of paragraph-based chunk strings.
     """
     raw = text.strip()
     if not raw:
@@ -157,6 +263,25 @@ def embed_chunks_gemini(
     model: str = "gemini-embedding-001",
     batch_size: int = 64,
 ) -> List[List[float]]:
+    """
+    Sends text chunks to the Gemini embeddings API and returns vectors.
+
+    Args:
+        chunks: List of chunk strings to embed.
+        model: Gemini embedding model name (default: gemini-embedding-001).
+        batch_size: How many chunks to send per API call.
+
+    Returns:
+        A list of embedding vectors (each vector is a list[float]).
+        The i-th vector corresponds to the i-th chunk.
+
+    Raises:
+        EnvironmentError: If GOOGLE_API_KEY is missing.
+        RuntimeError:
+            - If the API returns no embeddings
+            - If the response format is missing expected fields
+            - If the number of vectors doesn't match the number of chunks
+    """
     api_key = os.getenv("GOOGLE_API_KEY")
     if not api_key:
         raise EnvironmentError("Missing GOOGLE_API_KEY environment variable.")
@@ -205,9 +330,30 @@ CREATE TABLE embedded_chunks (
 
 CREATE INDEX IF NOT EXISTS embedded_chunks_file_name_idx ON embedded_chunks (file_name);
 """
+"""
+SQL script that resets the embedded_chunks table.
+
+What it does:
+- Drops embedded_chunks if it exists
+- Recreates it with the expected columns
+- Adds an index on file_name for faster filtering by document
+"""
 
 
 def get_database_url() -> str:
+    """
+    Gets the PostgreSQL connection URL
+
+    What it does:
+    - First tries DATABASE_URL from environment variables
+    - If not found, prompts the user to type it in
+
+    Returns:
+        A cleaned (stripped) PostgreSQL DATABASE_URL.
+
+    Raises:
+        EnvironmentError: If DATABASE_URL is not set and user enters nothing.
+    """
     env_url = os.getenv("DATABASE_URL")
     if env_url:
         return env_url.strip()
@@ -218,6 +364,19 @@ def get_database_url() -> str:
 
 
 def reset_pg_schema(conn) -> None:
+    """
+    Drops and recreates the embedded_chunks table.
+
+    What it does:
+    - Executes RESET_SCHEMA_SQL using the provided psycopg2 connection
+    - Commits the transaction
+
+    Args:
+        conn: An open psycopg2 connection.
+
+    Returns:
+        None
+    """
     with conn.cursor() as cur:
         cur.execute(RESET_SCHEMA_SQL)
     conn.commit()
@@ -225,7 +384,21 @@ def reset_pg_schema(conn) -> None:
 
 def insert_rows_pg(conn, rows: List[Tuple[str, str, str, str, str, List[float]]]) -> None:
     """
-    rows: (id, file_name, split_strategy, created_at, chunk_text, embedding)
+    Bulk inserts embedded chunk rows into PostgreSQL.
+
+    Expected row format:
+        (id, file_name, split_strategy, created_at, chunk_text, embedding)
+
+    What it does:
+    - Uses psycopg2 execute_batch() for efficient bulk inserts
+    - Commits after inserting
+
+    Args:
+        conn: An open psycopg2 connection.
+        rows: List of tuples matching the table columns.
+
+    Returns:
+        None
     """
     sql = """
     INSERT INTO embedded_chunks
@@ -242,6 +415,23 @@ def insert_rows_pg(conn, rows: List[Tuple[str, str, str, str, str, List[float]]]
 # CLI helpers
 # ----------------------------
 def prompt_choice(prompt: str, choices: List[str]) -> str:
+    """
+    Simple interactive menu prompt.
+
+    What it does:
+    - Prints the prompt + a numbered list of choices
+    - Accepts either:
+        - the number ("1", "2", ...)
+        - the exact choice string (e.g. "sentence_based")
+    - Keeps looping until the user enters something valid
+
+    Args:
+        prompt: Text shown to the user before the menu options.
+        choices: List of valid choice strings.
+
+    Returns:
+        The selected choice string (one of the values from choices).
+    """
     choice_map = {str(i + 1): c for i, c in enumerate(choices)}
     while True:
         print(prompt)
@@ -256,6 +446,19 @@ def prompt_choice(prompt: str, choices: List[str]) -> str:
 
 
 def prompt_int(prompt: str, min_value: int = 0) -> int:
+    """
+    Prompts the user for an integer (with validation).
+
+    What it does:
+    - Keeps asking until the user enters a valid integer >= min_value
+
+    Args:
+        prompt: Prompt text shown to the user.
+        min_value: Smallest allowed integer (default: 0).
+
+    Returns:
+        The validated integer.
+    """
     while True:
         raw = input(f"{prompt} ").strip()
         try:
@@ -268,6 +471,22 @@ def prompt_int(prompt: str, min_value: int = 0) -> int:
 
 
 def main():
+    """
+    Main CLI workflow: extract -> chunk -> embed -> store in PostgreSQL.
+
+    High-level flow:
+    1) Get DATABASE_URL (env or user input)
+    2) Ask user for a .docx or .pdf path and validate it
+    3) Ask user for chunking strategy + chunking parameters
+    4) Extract raw text from the file
+    5) Chunk the text according to the chosen strategy
+    6) Embed each chunk using Gemini embeddings
+    7) Build rows with metadata (id, filename, strategy, timestamp, text, vector)
+    8) Connect to Postgres
+       - reset the schema (drops + recreates table)
+       - insert all rows
+    9) Print success output
+    """
     db_url = get_database_url()
 
     file_path_str = input("Enter path to a .docx or .pdf file: ").strip().strip('"')
